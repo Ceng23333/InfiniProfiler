@@ -25,6 +25,8 @@ from .capture import (
     compare_capture_manifests,
     merge_capture,
 )
+from .host_signals import emit as emit_host_signals
+from .merge_naive_dlpti import merge as merge_naive_dlpti_docs
 from .models import NORMALIZE_SCHEMA, ProfileDocument
 from .promotion.autohelix import promotion_request, write_io_compat
 from .promotion.ranker import primary_wall_ratio, rank_paths
@@ -204,6 +206,21 @@ def build_parser() -> argparse.ArgumentParser:
     )
     rank_capture.add_argument("--capture-dir", type=Path, required=True)
     rank_capture.add_argument("--output", type=Path)
+
+    merge_naive = subparsers.add_parser(
+        "merge-naive-dlpti",
+        help="merge naive-sidecar host context into a dlpti profile",
+    )
+    merge_naive.add_argument("--dlpti-profile", type=Path, required=True)
+    merge_naive.add_argument("--naive-profile", type=Path, required=True)
+    merge_naive.add_argument("--output", type=Path, required=True)
+
+    host_signals = subparsers.add_parser(
+        "host-signals",
+        help="emit the Orchestrator host-signals payload from a profile",
+    )
+    host_signals.add_argument("--profile", type=Path, required=True)
+    host_signals.add_argument("--output", type=Path, required=True)
     return parser
 
 
@@ -571,6 +588,33 @@ def run_mctracer_gate(args: argparse.Namespace) -> int:
     return 0
 
 
+def run_merge_naive_dlpti(args: argparse.Namespace) -> int:
+    dlpti_doc = _load_profile(args.dlpti_profile)
+    naive_doc = _load_profile(args.naive_profile)
+    merged = merge_naive_dlpti_docs(dlpti_doc, naive_doc)
+    merged.write_json(args.output)
+    print(
+        f"wrote {args.output} sources={merged.capture.provenance.get('sources')} "
+        f"warnings={len(merged.warnings)}"
+    )
+    return 0
+
+
+def run_host_signals(args: argparse.Namespace) -> int:
+    profile = _load_profile(args.profile)
+    payload = emit_host_signals(profile)
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    args.output.write_text(
+        json.dumps(payload, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+    print(
+        f"wrote {args.output} parser={payload['parser']} "
+        f"host_signals={len(payload['host_signals'])}"
+    )
+    return 0
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -589,6 +633,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "build-source-map": run_build_source_map,
         "promotion-request-v2": run_request_v2,
         "evaluate-mechanism": run_evaluate_mechanism,
+        "merge-naive-dlpti": run_merge_naive_dlpti,
+        "host-signals": run_host_signals,
     }
     try:
         return handlers[args.command](args)
