@@ -270,3 +270,80 @@ def test_cli_roundtrip(tmp_path: Path):
     }
     by_name = {s["name"]: s for s in payload["host_signals"]}
     assert by_name["cpu_percent"]["source"] == "naive-sidecar"
+
+
+def test_sidecar_provenance_bounds_from_start_stop_rows(tmp_path: Path):
+    from infiniprofiler.tools.sidecar import normalize as normalize_sidecar
+
+    jsonl = tmp_path / "sidecar.jsonl"
+    rows = [
+        {"type": "start", "window_id": "w1", "ts_ns": 1000},
+        {"type": "start", "window_id": "w1", "ts_ns": 800, "timestamp_ns": None},
+        {"type": "metric", "name": "cpu_percent", "value": 1.0, "window_id": "w1"},
+        {"type": "stop", "window_id": "w1", "ts_ns": 5000},
+    ]
+    jsonl.write_text(
+        "\n".join(__import__("json").dumps(r) for r in rows) + "\n",
+        encoding="utf-8",
+    )
+    profile = normalize_sidecar(jsonl)
+    prov = profile.capture.provenance
+    assert prov["window_start_ns"] == 800.0
+    assert prov["window_end_ns"] == 5000.0
+
+
+def test_sidecar_bounds_absent_without_start_stop(tmp_path: Path):
+    import json as json_mod
+
+    from infiniprofiler.tools.sidecar import normalize as normalize_sidecar
+
+    jsonl = tmp_path / "sidecar.jsonl"
+    rows = [
+        {"type": "metric", "name": "cpu_percent", "value": 1.0, "window_id": "w1"},
+        {"type": "stop", "window_id": "w1", "ts_ns": 5000},
+    ]
+    jsonl.write_text(
+        "\n".join(json_mod.dumps(r) for r in rows) + "\n",
+        encoding="utf-8",
+    )
+    prov = normalize_sidecar(jsonl).capture.provenance
+    assert "window_start_ns" not in prov
+    assert "window_end_ns" not in prov
+
+
+def test_merge_integration_bounds_from_real_adapters(tmp_path: Path):
+    import json as json_mod
+
+    from infiniprofiler.adapters.dlpti import normalize as normalize_dlpti
+    from infiniprofiler.tools.sidecar import normalize as normalize_sidecar
+
+    fixture = Path(__file__).parent / "fixtures" / "dlpti_wrap_candidate.json"
+    dlpti = normalize_dlpti(fixture)
+    d_start = dlpti.capture.provenance["activity_start_ns"]
+    d_end = dlpti.capture.provenance["activity_end_ns"]
+    assert d_start < d_end
+
+    jsonl = tmp_path / "sidecar.jsonl"
+    rows = [
+        {"type": "start", "window_id": "w1", "ts_ns": int(d_start) + 10},
+        {
+            "type": "metric",
+            "name": "cpu_percent",
+            "value": 2.0,
+            "window_id": "w1",
+        },
+        {"type": "stop", "window_id": "w1", "ts_ns": int(d_start) + 30},
+    ]
+    jsonl.write_text(
+        "\n".join(json_mod.dumps(r) for r in rows) + "\n",
+        encoding="utf-8",
+    )
+    sidecar = normalize_sidecar(jsonl)
+    merged = merge(dlpti, sidecar)
+    naive = merged.capture.provenance["naive_sidecar"]
+    assert naive["window_overlap"] is not None and naive["window_overlap"] == 1.0
+    assert "naive_window_bounds_missing" not in merged.warnings
+    assert "naive_window_unknown_dlpti_bounds_missing" not in merged.warnings
+    assert not any(
+        w.startswith("naive_window_not_overlapping_dlpti") for w in merged.warnings
+    )

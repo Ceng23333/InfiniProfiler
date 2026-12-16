@@ -341,6 +341,8 @@ def extract_host_totals_us(
 	bucket_sums = empty_bucket_map()
 	timed = 0
 	untimed = 0
+	min_start_ns: Optional[float] = None
+	max_end_ns: Optional[float] = None
 
 	stream_path = doc.get("_stream_path")
 	if stream_path:
@@ -354,6 +356,19 @@ def extract_host_totals_us(
 		dt, du = _accumulate_activity(raw, totals, counts, bucket_sums)
 		timed += dt
 		untimed += du
+		# Activity window bounds (ns) for merge overlap; matches the first
+		# (start, end) branch of _duration_us. Skips non-numeric / inverted.
+		try:
+			start_ns = float(raw["start"])
+			end_ns = float(raw["end"])
+		except (KeyError, TypeError, ValueError):
+			continue
+		if end_ns < start_ns:
+			continue
+		if min_start_ns is None or start_ns < min_start_ns:
+			min_start_ns = start_ns
+		if max_end_ns is None or end_ns > max_end_ns:
+			max_end_ns = end_ns
 
 	busy = totals["kernel"] + totals["memcpy"]
 	submitted = totals["api"] + totals["command"]
@@ -366,6 +381,9 @@ def extract_host_totals_us(
 		"activity_count": timed + untimed,
 		"kernel_count": counts["kernel"],
 	}
+	if min_start_ns is not None and max_end_ns is not None:
+		meta["activity_start_ns"] = int(min_start_ns)
+		meta["activity_end_ns"] = int(max_end_ns)
 	return totals, meta, bucket_sums
 
 
@@ -492,6 +510,10 @@ def normalize(
 			"material_buckets": sorted(MATERIAL_BUCKETS),
 		},
 	)
+	# Activity window bounds (ns) for naive-sidecar merge overlap.
+	for key in ("activity_start_ns", "activity_end_ns"):
+		if key in meta:
+			capture.provenance[key] = meta[key]
 	return ProfileDocument(
 		capture=capture,
 		host_signals=_host_signals(totals, baseline_totals),

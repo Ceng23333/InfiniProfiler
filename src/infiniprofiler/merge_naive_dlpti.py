@@ -20,8 +20,13 @@ NAIVE_WARNING_PREFIX = "naive:"
 
 
 def _number(value: Any) -> Optional[float]:
-	if isinstance(value, (int, float)) and not isinstance(value, bool):
-		return float(value)
+	if isinstance(value, bool):
+		return None
+	if isinstance(value, int):
+		# Keep ns epoch ints exact: float64 cannot resolve sub-ULP spans.
+		return value
+	if isinstance(value, float):
+		return value
 	return None
 
 
@@ -84,10 +89,7 @@ def merge(
 	if s_bounds[0] is None or s_bounds[1] is None:
 		overlap_warnings.append("naive_window_bounds_missing")
 	if None not in d_bounds and None not in s_bounds:
-		overlap = overlap_fraction(
-			(float(d_bounds[0]), float(d_bounds[1])),
-			(float(s_bounds[0]), float(s_bounds[1])),
-		)
+		overlap = overlap_fraction(d_bounds, s_bounds)
 		if overlap < min_overlap:
 			overlap_warnings.append(
 				f"naive_window_not_overlapping_dlpti:{overlap:.4f}"

@@ -51,13 +51,32 @@ def _read_jsonl(path: Path) -> Tuple[List[Dict[str, Any]], List[str]]:
     return rows, warnings
 
 
+def _row_ts_ns(row: Dict[str, Any]) -> Optional[Any]:
+    """Numeric ts_ns (or timestamp_ns alias) from a start/stop row.
+
+    Ints are kept as ints: ns epoch values exceed float64 resolution and
+    sub-ULP offsets must not collapse the window span.
+    """
+    for key in ("ts_ns", "timestamp_ns"):
+        value = row.get(key)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            continue
+        return value
+    return None
+
+
 def _aggregate(
     rows: List[Dict[str, Any]],
-) -> Tuple[Dict[str, Dict[str, Any]], List[str], set, List[Dict[str, Any]]]:
+) -> Tuple[
+    Dict[str, Dict[str, Any]], List[str], set, List[Dict[str, Any]], Dict[str, Any]
+]:
     metrics: Dict[str, Dict[str, Any]] = {}
     warnings: List[str] = []
     window_ids: set = set()
     span_rows: List[Dict[str, Any]] = []
+    start_ts: List[float] = []
+    stop_ts: List[float] = []
+    window_bounds: Dict[str, Any] = {}
 
     for line_number, row in enumerate(rows, 1):
         kind = str(row.get("type") or "")
@@ -91,13 +110,24 @@ def _aggregate(
                     continue
                 # Structured fields on metric rows are informational only.
                 del field_value
-        elif kind in ("start", "stop"):
-            pass
+        elif kind == "start":
+            ts = _row_ts_ns(row)
+            if ts is not None:
+                start_ts.append(ts)
+        elif kind == "stop":
+            ts = _row_ts_ns(row)
+            if ts is not None:
+                stop_ts.append(ts)
         else:
             warnings.append(f"unknown_record_type:{line_number}:{kind}")
+    # Window bounds contract for merge overlap: present only when at least
+    # one start and one stop row carry timestamps.
+    if start_ts and stop_ts:
+        window_bounds["window_start_ns"] = min(start_ts)
+        window_bounds["window_end_ns"] = max(stop_ts)
     ranges, range_warnings = aggregate_engine_ranges(span_rows)
     warnings.extend(range_warnings)
-    return metrics, warnings, window_ids, ranges
+    return metrics, warnings, window_ids, ranges, window_bounds
 
 
 def normalize(
@@ -107,7 +137,13 @@ def normalize(
     mode: str = "sidecar",
 ) -> ProfileDocument:
     rows, warnings = _read_jsonl(input_path)
-    metrics, parse_warnings, window_ids, engine_ranges = _aggregate(rows)
+    (
+        metrics,
+        parse_warnings,
+        window_ids,
+        engine_ranges,
+        window_bounds,
+    ) = _aggregate(rows)
     warnings.extend(parse_warnings)
 
     baseline_metrics: Dict[str, Dict[str, Any]] = {}
@@ -120,6 +156,7 @@ def normalize(
             baseline_parse_warnings,
             baseline_windows,
             baseline_ranges,
+            _baseline_window_bounds,
         ) = _aggregate(baseline_rows)
         warnings.extend("baseline:" + item for item in baseline_warnings)
         warnings.extend("baseline:" + item for item in baseline_parse_warnings)
@@ -158,6 +195,7 @@ def normalize(
         "window_matched": matched_window,
     }
     provenance.update(provenance_payload(engine_ranges))
+    provenance.update(window_bounds)
     if baseline_path is not None:
         baseline_window_id = next(iter(baseline_windows)) if len(baseline_windows) == 1 else None
         windows_matched = (
